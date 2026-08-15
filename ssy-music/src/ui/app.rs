@@ -1,18 +1,11 @@
-use futures_util::FutureExt;
-use futures_util::SinkExt;
-use futures_util::StreamExt;
-use ringbuf::traits::Consumer;
-use ringbuf::traits::Observer;
-use ringbuf::traits::Split;
-use spectrum_analyzer::scaling::divide_by_N_sqrt;
-use spectrum_analyzer::windows::hann_window;
-use spectrum_analyzer::{FrequencyLimit, samples_fft_to_spectrum};
-
+use super::fetch;
 use super::pages;
 use super::player_manger;
+use super::sub_builders;
 use super::widgets;
 use crate::api;
 use crate::ui::event;
+use crate::ui::sub_builders_;
 
 /// 播放模式
 enum PlayMode {
@@ -61,83 +54,6 @@ pub enum AppMessage {
     Tick,
 }
 
-/// 获取音乐列表
-async fn get_list(
-    api: std::sync::Arc<api::request::MusicClient>,
-    value: Option<String>,
-) -> Vec<(api::data::Song, Vec<u8>)> {
-    let songs = api.fetch_songs(value).await.unwrap_or_default();
-
-    let futures = songs.into_iter().map(|song| {
-        let api = api.clone();
-        async move {
-            let image_data = api.get_image(song.id).await.unwrap_or_default();
-            (song, image_data)
-        }
-    });
-
-    futures_util::future::join_all(futures).await
-}
-
-/// 获取音乐字节数据
-async fn get_song_bytes(api: std::sync::Arc<crate::api::request::MusicClient>, id: u64) -> Vec<u8> {
-    let mut song_bytes = Vec::new();
-    let stream = api.fetch_audio_stream(id).await.unwrap();
-
-    tokio::pin!(stream);
-
-    while let Some(chunk) = stream.next().await {
-        match chunk {
-            Ok(byte) => {
-                song_bytes.extend_from_slice(&byte);
-            }
-            Err(_e) => {}
-        }
-    }
-
-    song_bytes
-}
-
-/// 获取音乐数据
-async fn get_song_data(api: std::sync::Arc<api::request::MusicClient>, id: u64) -> api::data::Song {
-    let option = api.fetch_song_data(id).await;
-    match option {
-        Some(song) => song,
-        None => api::data::Song {
-            id,
-            title: "".to_string(),
-            artist: "".to_string(),
-            album: "".to_string(),
-            path: "".to_string(),
-            image: "".to_string(),
-            duration: 520.0,
-        },
-    }
-}
-
-/// 获取图片字节数据
-async fn get_image_bytes(
-    api: std::sync::Arc<crate::api::request::MusicClient>,
-    id: u64,
-) -> Option<Vec<u8>> {
-    api.get_image(id).await
-}
-
-/// 获取歌词
-async fn get_lyric_data(api: std::sync::Arc<api::request::MusicClient>, id: u64) -> Option<String> {
-    api.fetch_lyrics(id).await
-}
-
-async fn get_song_and_image(
-    api: std::sync::Arc<api::request::MusicClient>,
-    id: u64,
-) -> (api::data::Song, Vec<u8>) {
-    let song = get_song_data(api.clone(), id).await;
-    let image = get_image_bytes(api.clone(), id).await.unwrap();
-
-    (song, image)
-}
-
 impl App {
     /// 网络更新歌曲的Task,由于是纯逻辑,所以提出一个函数
     fn updata_song_net(
@@ -149,16 +65,22 @@ impl App {
 
         self.player_manger.playing_idx = self.player_manger.get_index_form_id(id).unwrap();
 
-        let get_song_bytes =
-            iced::Task::perform(get_song_bytes(api.clone(), id), AppMessage::SongBytes);
-        let get_image_bytes =
-            iced::Task::perform(get_image_bytes(api.clone(), id), AppMessage::ImageData);
+        let get_song_bytes = iced::Task::perform(
+            fetch::get_song_bytes(api.clone(), id),
+            AppMessage::SongBytes,
+        );
+        let get_image_bytes = iced::Task::perform(
+            fetch::get_image_bytes(api.clone(), id),
+            AppMessage::ImageData,
+        );
         let get_song_data =
-            iced::Task::perform(get_song_data(api.clone(), id), AppMessage::SongData);
-        let get_lyric_str =
-            iced::Task::perform(get_lyric_data(api.clone(), id), AppMessage::LyricData);
+            iced::Task::perform(fetch::get_song_data(api.clone(), id), AppMessage::SongData);
+        let get_lyric_str = iced::Task::perform(
+            fetch::get_lyric_data(api.clone(), id),
+            AppMessage::LyricData,
+        );
         let get_song_and_image =
-            iced::Task::perform(get_song_and_image(api.clone(), id), AppMessage::Song);
+            iced::Task::perform(fetch::get_song_and_image(api.clone(), id), AppMessage::Song);
         iced::Task::batch(vec![
             get_song_bytes,
             get_image_bytes,
@@ -302,7 +224,7 @@ impl App {
                             match self.play_mode {
                                 PlayMode::Net => {
                                     let fetch_task = iced::Task::perform(
-                                        get_list(self.api.clone(), value),
+                                        fetch::get_list(self.api.clone(), value),
                                         AppMessage::Songs,
                                     );
                                     return iced::Task::batch(vec![page_task, fetch_task]);
@@ -344,7 +266,7 @@ impl App {
                                     self.player_manger.list.push(id);
 
                                     return iced::Task::perform(
-                                        get_song_and_image(self.api.clone(), id),
+                                        fetch::get_song_and_image(self.api.clone(), id),
                                         AppMessage::Song,
                                     );
                                 }
@@ -408,7 +330,7 @@ impl App {
                                     self.player_manger.list.push(id);
 
                                     let task = iced::Task::perform(
-                                        get_song_and_image(self.api.clone(), id),
+                                        fetch::get_song_and_image(self.api.clone(), id),
                                         AppMessage::Song,
                                     );
 
@@ -540,7 +462,7 @@ impl App {
     /// 订阅
     pub fn subscription(&self) -> iced::Subscription<AppMessage> {
         iced::Subscription::batch(vec![
-            iced::Subscription::run(player_work).map(AppMessage::AppEventMessage),
+            iced::Subscription::run(sub_builders_::player_work).map(AppMessage::AppEventMessage),
             iced::time::every(std::time::Duration::from_millis(10)).map(|_| AppMessage::Tick),
             iced::event::listen_with(|event, _status, _window_id| match event {
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. }) => {
@@ -588,120 +510,6 @@ impl App {
             }
         }
     }
-}
-
-const FFT_SIZE: usize = 2048;
-
-/// player订阅的构建器
-fn player_work() -> impl iced::futures::Stream<Item = event::app::AppEvent> {
-    iced::stream::channel(100, async |mut output| {
-        let (sender, mut receiver) =
-            iced::futures::channel::mpsc::channel::<event::player::PlayerEvent>(100);
-
-        // 初始化缓冲区
-        let ring_buffer = ringbuf::HeapRb::<f32>::new(FFT_SIZE * 8);
-        let (producer, mut consumer) = ring_buffer.split();
-        let producer_arc = std::sync::Arc::new(std::sync::Mutex::new(producer));
-
-        let mut player_handle = crate::player::handle::PlayerHandle::new(producer_arc);
-
-        let (fft_tx, fft_rx) = std::sync::mpsc::channel();
-
-        // 傅里叶变换采集器
-        std::thread::spawn(move || {
-            let mut fft_buffer = vec![0.0f32; FFT_SIZE];
-            let num_bands = 64;
-            let sample_rate = 44100; // 默认采样率
-
-            loop {
-                if consumer.occupied_len() >= FFT_SIZE {
-                    consumer.pop_slice(&mut fft_buffer);
-
-                    let windowed = hann_window(&fft_buffer);
-
-                    if let Ok(spectrum) = samples_fft_to_spectrum(
-                        &windowed,
-                        sample_rate,
-                        FrequencyLimit::Range(20.0, 4000.0),
-                        Some(&divide_by_N_sqrt),
-                    ) {
-                        let raw_data = spectrum.data();
-                        if !raw_data.is_empty() {
-                            let chunk_size = (raw_data.len() / num_bands).max(1);
-                            let mut bands = Vec::with_capacity(num_bands);
-
-                            for chunk in raw_data.chunks(chunk_size) {
-                                let avg_amp: f32 = chunk.iter().map(|(_, a)| a.val()).sum::<f32>()
-                                    / chunk.len() as f32;
-
-                                let db = if avg_amp > 0.0 {
-                                    20.0 * avg_amp.log10()
-                                } else {
-                                    -60.0
-                                };
-                                let normalized = ((db - (-60.0)) / 60.0).clamp(0.0, 1.0);
-                                bands.push(normalized);
-                            }
-
-                            let _ = fft_tx.send(bands);
-                        }
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        });
-
-        let _ = output.send(event::app::AppEvent::Ready(sender)).await;
-        let _ = output.send(event::app::AppEvent::FftReceiver(fft_rx)).await;
-
-        let mut is_playing = false;
-
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
-
-        loop {
-            iced::futures::select! {
-                cmd = receiver.next().fuse() => {
-                    if let Some(cmd) = cmd {
-                        match cmd {
-                            event::player::PlayerEvent::Play => {
-                                is_playing = true;
-                                player_handle.play();
-                            }
-                            event::player::PlayerEvent::Pause => {
-                                is_playing = false;
-                                player_handle.pause();
-                            }
-                            event::player::PlayerEvent::PlayBytes(data) => {
-                                is_playing = true;
-                                player_handle.play_form_bytes(data);
-                            }
-                            event::player::PlayerEvent::Seek(time) => {
-                                player_handle.seek(time);
-                            }
-                            event::player::PlayerEvent::PlayPath(path) => {
-                                is_playing = true;
-                                player_handle.play_path(path);
-                            }
-                            event::player::PlayerEvent::SetVolume(value) => {
-                                player_handle.set_volume(value);
-                            }
-                        }
-                    }
-                }
-
-                _ = ticker.tick().fuse() => {
-                    if is_playing {
-                        let time = player_handle.get_pos_time();
-                        let _ = output.send(event::app::AppEvent::PlayTime(time)).await;
-
-                        if player_handle.is_empty() {
-                            let _ = output.send(event::app::AppEvent::Next).await;
-                        }
-                    }
-                }
-            }
-        }
-    })
 }
 
 impl Default for App {

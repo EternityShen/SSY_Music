@@ -22,6 +22,7 @@ cpal = "0.18.1"
 ringbuf = "0.5.1"
 dasp_sample = "0.11.0"
 spectrum-analyzer = "1.8.0"
+kira = { version = "0.12.3", features = ["cpal", "symphonia", "mp3", "flac", "wav", "ogg"] }
 
 [package.metadata.deb]
 maintainer = "shenternity2008@outlook.com"
